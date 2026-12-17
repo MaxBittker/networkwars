@@ -71,7 +71,7 @@ export function createReviewer(makeEngine, workers = REVIEW_WORKERS) {
     parked.push({ resolve, priority }); wake();
   });
   const leaveLane = () => { running--; wake(); };
-  const setLanes = (n) => { limit = Math.max(1, Math.min(workers, n | 0)); wake(); };
+  const setLanes = (n) => { limit = Math.max(0, Math.min(workers, n | 0)); wake(); };
   function acquireReviewer() {
     if (!reviewPool.all.length)
       for (let k = 0; k < workers; k++) {

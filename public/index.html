@@ -155,8 +155,10 @@
   .srow { display:flex; align-items:center; gap:10px; padding:8px 10px; border-radius:10px;
     background:rgba(255,255,255,.035); margin-bottom:6px; cursor:pointer; }
   .srow:active { background:rgba(255,255,255,.10); }
-  .srow canvas { width:46px; height:46px; flex:0 0 auto; background:rgba(0,0,0,.3); border-radius:7px; }
+  .srow canvas, .srow .nothumb { width:46px; height:46px; flex:0 0 auto; background:rgba(0,0,0,.3); border-radius:7px; }
   .srow .meta { flex:1; min-width:0; }
+  #rows-more { text-align:center; padding:10px; border-radius:9px; margin-top:4px;
+    background:rgba(95,208,214,.08); border:1px solid rgba(95,208,214,.25); font-size:13px; }
   .srow .sd { font-size:11px; color:#5f9e8e; font-family:ui-monospace, Menlo, monospace; }
   .srow .vs { font-size:13px; font-weight:700; margin-top:2px; }
   .tag { display:inline-block; padding:1px 6px; border-radius:5px; font-size:11px;
@@ -349,10 +351,12 @@ import { LEGACY_RULES_VERSION, RULES_VERSION, RELEASE } from './game-version.js'
 import { aiWinCurve, youWinCurve } from './projections.js';
 import { createReplayInspector } from './replay.js';
 import { skillHistory, skillComparison, skillTrend } from './skill.js';
+import { createStore } from './storage.js';
 
-// The AI plays at the strength the app's autoplay/live driver uses: 6000-sim floor,
-// adaptive up to the worker's 150k ceiling with the visit/value-margin early stop.
-const AI_SIMS = 6000;
+// The AI runs a 3000-sim floor, adaptive up to the worker's 32k ceiling with
+// value-stop + deepthink gating (HARD_SET.md: strength saturates at 32k; 96.0%
+// over 300 seeds at ~140k sims/game, ~9-10x faster than the old 150k ceiling).
+const AI_SIMS = 3000;
 const WIN_NODES = 24;                     // faction node count that ends the game
 
 const $ = (id) => document.getElementById(id);
@@ -494,19 +498,21 @@ const blankRound = (seed) => ({ seed, rules: RULES_VERSION, at: Date.now(), star
 // new_game() seeds mulberry32 with this; keep it in 1..2^31-1 like the app does.
 const randSeed = () => Math.floor(Math.random() * 0x7ffffffe) + 1;
 
-// localStorage is the only store and Safari caps it near 5 MB per origin (counted in
-// UTF-16, so ~2.5M chars). A finished seed with its review weighs ~15-20 KB, so a
-// long-running tally WILL reach the cap — and a setItem that threw used to be
-// swallowed here, silently freezing the saved state at whatever last fit: every
-// reload then resumed that same stale seed (the "same seeds over and over" bug,
-// 2026-09-04). Now the write is kept under a soft cap (and retried on a hard
-// quota error) by stripping REPLAY DETAIL from the oldest finished pairs: moves,
-// labels, per-turn history and the start board go; the W-L result and the review's
-// per-decision gaps (what the tally cards and the skill graph read) stay. A
-// trimmed seed just can't be opened in the analysis panel any more.
-const SAVE_CAP = 2.0e6;       // chars (~100 seeds of full detail) — headroom under Safari's quota
+// Primary persistence is incremental IndexedDB (`storage.js`): one record per
+// round, written asynchronously so thousands of games never trigger multi-MB
+// synchronous JSON.stringify/localStorage stalls or hit Safari's ~5 MB quota.
+// Legacy `localStorage` (`nwH2H`) migrates once on boot and remains the fallback
+// (with oldest-first trimming under SAVE_CAP) if IndexedDB is unavailable.
+const SAVE_CAP = 2.0e6;       // chars (~100 seeds of full detail) — localStorage fallback cap
 let trimNoted = false;
-function save() {
+function loadLocal() {
+  try {
+    const m = JSON.parse(localStorage.getItem(KEY) || 'null');
+    if (m && Array.isArray(m.rounds) && m.rounds.length) return m;
+  } catch (_) {}
+  return null;
+}
+function saveLocal() {
   for (;;) {
     const js = JSON.stringify(M);
     if (js.length > SAVE_CAP && trimOldest()) continue;
@@ -520,6 +526,20 @@ function save() {
       }
     }
   }
+}
+const store = createStore({
+  key: KEY,
+  dbName: KEY,
+  loadFallback: loadLocal,
+  saveFallback: saveLocal,
+  onError: (e) => {
+    console.warn('tally save failed:', e);
+    diag.saveFails++; diag.lastSaveError = errMsg(e);
+    reportError('save', diag.lastSaveError);
+  },
+});
+function save(indices) {
+  return store.save(M, indices);
 }
 // Oldest untrimmed pair that is fully finished, not the seed in play, and not being
 // scored right now (its reviewer still walks r.you.moves). false when nothing's left.
@@ -562,14 +582,17 @@ function trimRound(r) {
     : null;
 }
 function load() {
-  try {
-    const m = JSON.parse(localStorage.getItem(KEY) || 'null');
-    if (m && Array.isArray(m.rounds) && m.rounds.length) {
-      m.rounds.forEach(invalidateStaleReview);
-      return m;
-    }
-  } catch (_) {}
-  return null;
+  return store.load().then((m) => {
+    if (!m || !Array.isArray(m.rounds) || !m.rounds.length) return null;
+    const dirty = [];
+    m.rounds.forEach((r, k) => {
+      const before = r.you.review;
+      invalidateStaleReview(r);
+      if (r.you.review !== before) dirty.push(k);
+    });
+    if (dirty.length && store.info().mode === 'idb') store.save(m, dirty);
+    return m;
+  });
 }
 const cur = () => M.rounds[M.idx];
 
@@ -594,12 +617,12 @@ function sampleHist(side, s) {
 
 // Stamp a finished game's outcome. Per the project's gameplay policy there is no
 // surrender — every seed reaches a natural terminal.
-function recordEnd(side, s) {
+function recordEnd(side, s, i = M.idx) {
   if (!s.over) return false;
   side.result = s.youWon ? 'won' : 'lost';
   side.turns = s.turn;
   side.red = s.counts.red;
-  save();
+  save(i);
   return true;
 }
 
@@ -685,10 +708,17 @@ function nextAiSeed() {
   return -1;
 }
 
+// Pause background scoring while the AI is playing unless an analysis panel is
+// open on screen: on a phone, a concurrent grading worker competes for the two
+// performance cores and heats up the device while you wait on the AI result.
+function syncReviewLanes() {
+  reviewer.setLanes(!aiBusy ? reviewer.workers : seedPanelOn(sdIdx) ? 1 : 0);
+}
+
 async function aiPump() {
   if (aiBusy) return;
   aiBusy = true;
-  reviewer.setLanes(1);                        // the live game gets the cores
+  syncReviewLanes();
   try {
     for (;;) {
       const i = nextAiSeed();
@@ -705,7 +735,7 @@ async function aiPump() {
   } finally {
     note('ai-idle');
     aiBusy = false;
-    reviewer.setLanes(reviewer.workers);       // idle: background scoring may fan out
+    syncReviewLanes();                         // idle: background scoring may fan out
     paintBadge(null, true);
   }
 }
@@ -752,20 +782,19 @@ async function aiPlaySeed(i) {
     // ambient badge: blurred+grey board. No seed/turn/win%/result readout —
     // that would spoil the seed you're playing.
     paintBadge(s.nodes, false);
-    if (g.moves.length % 4 === 0) save();        // throttled: full-state write per move is wasteful
+    if (g.moves.length % 4 === 0) save(i);       // throttled incremental write
     if (!s.over && nextAiSeed() !== i) {
       note('ai-switch', { i, moves: g.moves.length });
-      save();
+      save(i);
       await aiStep(`/api/game/${s.id}`, 'DELETE');
       return;
     }
     await sleep(0);                              // yield so the UI stays smooth
   }
   if (!s.over) throw new Error('AI move limit reached');
-  recordEnd(g, s);
+  recordEnd(g, s, i);
   note('ai-done', { i, result: g.result, moves: g.moves.length });
   await aiStep(`/api/game/${s.id}`, 'DELETE');
-  save();
   renderStrip();
   refreshSeedPanel(i);                  // an analysis open on this seed fills in now
   // If you already finished this seed, the pair is complete — reveal it.
@@ -1162,26 +1191,55 @@ function showResults() {
     <div id="rows"></div>`;
 
   const rows = $('rows');
-  for (let i = M.rounds.length - 1; i >= 0; i--) {
-    const r = M.rounds[i];
-    if (!r.you.result && !r.you.moves.length) continue;      // untouched current seed
-    const row = document.createElement('div');
-    row.className = 'srow';
-    const c = document.createElement('canvas'); c.width = 46; c.height = 46;
-    const meta = document.createElement('div'); meta.className = 'meta';
-    meta.innerHTML = `<div class="sd">#${i + 1} · seed ${r.seed}</div>`
-      + `<div class="vs">You ${resTag(r.you.result)} &nbsp;·&nbsp; AI ${resTag(r.ai.result)}</div>`;
-    const go = document.createElement('div'); go.className = 'go'; go.textContent = r.trim ? '' : '›';
-    row.appendChild(c); row.appendChild(meta); row.appendChild(go);
-    if (r.trim) {                 // replay detail was trimmed to fit storage — result only
-      row.style.opacity = '.55';
-      meta.querySelector('.sd').textContent += ' · detail trimmed';
-    } else {
-      row.onclick = () => { closeRes(); openSeed(i, { fromResults: true }); };
+  const ROWS_PAGE = 80;
+  let nextRow = M.rounds.length - 1;
+  const appendRows = () => {
+    const oldMore = $('rows-more');
+    if (oldMore) oldMore.remove();
+    const frag = document.createDocumentFragment();
+    let shown = 0;
+    while (nextRow >= 0 && shown < ROWS_PAGE) {
+      const i = nextRow--;
+      const r = M.rounds[i];
+      if (!r.you.result && !r.you.moves.length) continue;      // untouched current seed
+      const row = document.createElement('div');
+      row.className = 'srow';
+      let thumb;
+      if (r.startNodes) {
+        thumb = document.createElement('canvas'); thumb.width = 46; thumb.height = 46;
+      } else {
+        thumb = document.createElement('div'); thumb.className = 'nothumb';
+      }
+      const meta = document.createElement('div'); meta.className = 'meta';
+      meta.innerHTML = `<div class="sd">#${i + 1} · seed ${r.seed}</div>`
+        + `<div class="vs">You ${resTag(r.you.result)} &nbsp;·&nbsp; AI ${resTag(r.ai.result)}</div>`;
+      const go = document.createElement('div'); go.className = 'go'; go.textContent = r.trim ? '' : '›';
+      row.appendChild(thumb); row.appendChild(meta); row.appendChild(go);
+      if (r.trim) {                 // replay detail was trimmed to fit storage — result only
+        row.style.opacity = '.55';
+        meta.querySelector('.sd').textContent += ' · detail trimmed';
+      } else {
+        row.onclick = () => { closeRes(); openSeed(i, { fromResults: true }); };
+      }
+      frag.appendChild(row);
+      if (r.startNodes) drawThumb(thumb, r.startNodes);
+      shown++;
     }
-    rows.appendChild(row);
-    if (r.startNodes) drawThumb(c, r.startNodes);
-  }
+    rows.appendChild(frag);
+    if (nextRow >= 0) {
+      const more = document.createElement('div');
+      more.id = 'rows-more';
+      more.className = 'act';
+      more.textContent = `Show older seeds (${nextRow + 1} more)`;
+      more.onclick = appendRows;
+      rows.appendChild(more);
+    }
+  };
+  appendRows();
+  $('res-body').onscroll = () => {
+    const b = $('res-body');
+    if (nextRow >= 0 && b.scrollTop + b.clientHeight >= b.scrollHeight - 240) appendRows();
+  };
   $('ov-res').classList.add('show');
   document.querySelectorAll('#skzoom button').forEach(el => {
     el.onclick = () => setSkillZoom(el.dataset.z);
@@ -1196,9 +1254,9 @@ function showResults() {
 $('tally').onclick = showResults;
 const closeRes = () => $('ov-res').classList.remove('show');
 $('res-close').onclick = closeRes;
-$('res-reset').onclick = () => {
+$('res-reset').onclick = async () => {
   if (!confirm('Reset the whole tally? Every seed, result and review is discarded.')) return;
-  try { localStorage.removeItem(KEY); } catch (_) {}
+  await store.clear();
   location.reload();
 };
 
@@ -1358,6 +1416,7 @@ function openSeed(i, opts = {}) {
   // Show BEFORE painting: every canvas here sizes itself from getBoundingClientRect,
   // which is 0x0 while the overlay is still display:none.
   $('ov-seed').classList.add('show');
+  syncReviewLanes();
   ib = new Board($('ib'), $('ibwrap'));
   redrawSeedGraphs(r);
   $('pg').onclick = pgTap;
@@ -1384,6 +1443,7 @@ $('sd-close').onclick = () => {
   ++inspectSeq;
   clearTimeout(hoverTimer);
   $('ov-seed').classList.remove('show');
+  syncReviewLanes();
   if (sdFromResults) showResults();
 };
 
@@ -1559,14 +1619,14 @@ async function runReview(i) {
       scheduleReviewPaint();
       if (performance.now() - checkpointAt >= 1000) {
         checkpointAt = performance.now();
-        save();
+        save(i);
       }
     }, () => seedPanelOn(i) ? Number.MAX_SAFE_INTEGER : i);
-    save();
+    save(i);
   } catch (e) {
     reviewErr[i] = String(e && e.message || e);
     reportError('review', `seed ${i + 1}: ${errMsg(e)}`);
-    save();                          // keep completed positions available for retry
+    save(i);                         // keep completed positions available for retry
   } finally {
     reviewing.delete(i);
   }
@@ -1662,19 +1722,22 @@ $('mi-paste').onclick = async () => {
 // one JSON download, plus the session's diagnostics (see `diag`). The in-memory
 // tally is exported, not the stored copy: it is never older, and if saves have been
 // failing it is the only complete one. ----
-$('mi-export').onclick = () => {
+$('mi-export').onclick = async () => {
   menupop.classList.remove('show');
   save();
+  await store.flush();
   const get = (k) => { try { return localStorage.getItem(k); } catch (_) { return null; } };
-  const tally = JSON.stringify(M), stored = get(KEY), now = performance.now();
+  const sinfo = store.info();
+  const tally = JSON.stringify(M), stored = sinfo.mode === 'localStorage' ? get(KEY) : null, now = performance.now();
   const data = {
     app: 'network-wars-h2h', exported: new Date().toISOString(),
     tally: M,
     settings: Object.fromEntries(['nwSweep', 'nwSpeed', 'nwSkillZoom'].map(k => [k, get(k)])),
     diagnostics: {
       userAgent: navigator.userAgent, hardwareConcurrency: navigator.hardwareConcurrency,
-      reviewWorkers: reviewer.workers, tallyChars: tally.length,
-      storedChars: stored == null ? null : stored.length, storedInSync: stored === tally,
+      reviewWorkers: reviewer.workers, rounds: M.rounds.length, storage: sinfo, tallyChars: tally.length,
+      storedChars: stored == null ? null : stored.length,
+      storedInSync: sinfo.mode === 'idb' ? sinfo.fails === 0 : stored === tally,
       aiBusy, aiErr, reviewErr, reviewing: [...reviewing],
       inFlight: engines.flatMap(e => [...e.pending.values()].map(p =>
         ({ engine: e.name, path: p.path, ageS: Math.round(now - p.t) / 1000 }))),
@@ -1719,7 +1782,7 @@ function errContext() {
       : latestRelease === RELEASE ? ' (latest)' : ` — newer ${short(latestRelease)} deployed, reload`),
     navigator.userAgent,
     `cores ${navigator.hardwareConcurrency} · review workers ${reviewer.workers}`
-      + ` · AI ${aiBusy ? 'busy' : 'idle'} · failed saves ${diag.saveFails}`,
+      + ` · AI ${aiBusy ? 'busy' : 'idle'} · ${store.info().mode} · failed saves ${diag.saveFails}`,
     `AI searches ${diag.aiSearches}`
       + (diag.aiSearches ? `, avg ${s(diag.aiSearchMs / diag.aiSearches)}, max ${s(diag.aiSearchMaxMs)}` : ''),
     `in flight: ${inFlight.join('; ') || 'none'}`,
@@ -1811,11 +1874,11 @@ async function resume() {
 paintBadge(null, true);
 // Straight into a game: no intro gate. A stored tally resumes where you left off,
 // otherwise the first seed is dealt immediately.
-const prev = load();
+const prev = await load();
 if (prev) { M = prev; renderStrip(); resume(); scorePump(); }
 else {
   M = { rounds: [blankRound(randSeed())], idx: 0 };
-  save();
+  save(0);
   startSeed();
 }
 </script>

@@ -255,6 +255,13 @@ class Engine {
   // has >= minVis visits AND its win-prob is decisive (<=lo or >=hi) or beats the
   // runner-up by >=gap. Verified offline: ~3x fewer sims/move, no winrate change.
   setValueStop(lo, hi, gap, minVis) { this.M._uct_set_value_stop(lo, hi, gap, minVis | 0); }
+  // Relative-margin early stop: once the leader has >= minVis visits, stop if
+  // it dominates the runner-up (b1 >= ratio * (b2 + 1)) OR win-prob >= behind.
+  // Keeps deep search for genuinely contested comeback positions without
+  // spending half the ceiling on clear moves. Ignored in grading mode.
+  setDeepthink(ratio, minVis, behind = 2.0) {
+    this.M._uct_set_deepthink(ratio, minVis | 0, behind);
+  }
   // Grading mode: accurate comparison ACROSS root moves (root min-visit floor, no
   // dominance early-stops, second-half Q readout) instead of fastest best-move pick.
   // 0 = off (default, bit-identical search), 1 = on. STICKY — callers must reset.

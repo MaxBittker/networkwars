@@ -79,7 +79,9 @@ await throttled.grade(round(7, 8));
 assert.equal(peak, 1, 'one lane while the AI plays');
 throttled.setLanes(0);
 peak = 0;
-const parked = throttled.grade(round(8, 8));   // must not deadlock at zero lanes
+const parked = throttled.grade(round(8, 8));   // pauses cleanly at zero lanes without deadlock
+await tick();
+assert.equal(active, 0, 'zero lanes pauses background scoring while the AI plays');
 throttled.setLanes(4);                          // AI went idle mid-review: fan back out
 await parked;
 assert.equal(peak, 4, 'lanes resume when the AI goes idle');
@@ -163,7 +165,7 @@ await pumpCtx.aiPump();
 assert.deepEqual(played, [3, 2, 1, 0], 'the seed in play is finished first, then the backlog');
 assert.deepEqual(Object.keys(pumpCtx.aiErr), ['2'], 'the unplayable seed is remembered, not retried');
 assert.equal(pumpCtx.aiBusy, false);
-assert.deepEqual(lanes, [1, 6], 'reviews yield the cores while the AI plays, and get them back');
+assert.deepEqual(lanes, [0, 6], 'background reviews pause while the AI plays with no panel open, then fan back out');
 // A seed dealt while the pump runs is picked up without a second pump.
 played.length = 0;
 const growing = pumpCtx.aiPlaySeed;
@@ -184,6 +186,9 @@ assert.deepEqual(played, [1, 2, 0], 'finish the just-played pair before the next
 pumpCtx.M.rounds = [dealt(), dealt(), dealt()];
 pumpCtx.seedPanelOn = () => true;
 assert.equal(pumpCtx.nextAiSeed(), 0, 'an inspected pair has priority');
+lanes.length = 0;
+await pumpCtx.aiPump();
+assert.deepEqual(lanes, [1, 6], 'an open analysis panel keeps one review lane while the AI plays');
 console.log('PASS: AI pump plays the current seed first, isolates a failed seed, paces reviews');
 
 // Run the actual AI move loop: interrupt an older seed, then resume its saved

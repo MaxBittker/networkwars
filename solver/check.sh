@@ -17,7 +17,7 @@ for gate in validate_fast validate_wasm legacy_rules_gate site_gate; do
   uv run --project solver python "solver/$gate.py"
 done
 
-for gate in board projection skill review_scheduler rules_worker; do
+for gate in board projection skill storage review_scheduler rules_worker; do
   node "solver/${gate}_gate.mjs"
 done
 node solver/worker_gate.mjs 40

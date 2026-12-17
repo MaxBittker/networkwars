@@ -178,9 +178,10 @@ function buildResult(acts, visits, q) {
 }
 
 // Adaptive budget: floor `sims`, ceiling `maxSims`. The search runs past the
-// floor only while the top two root moves stay close (it thinks harder exactly
-// when the position is close), and stops once the best move is uncatchable.
-// maxSims ~150k ≈ up to ~4-5s in the worker on a genuinely contested position.
+// floor only while the top two root moves stay close AND RED is not already
+// comfortably ahead (deepthink gating, HARD_SET.md: strength saturates at 32k),
+// and stops once the leader dominates or is uncatchable.
+// maxSims 32k ≈ ~0.2-1s in the worker on genuinely contested positions (~18 MiB heap).
 //
 // Driven in CHUNK-sized steps over a persistent tree (bit-identical to the
 // one-shot uctSearch) so we can post intermediate root stats: with `tag` set, a
@@ -200,7 +201,7 @@ function buildResult(acts, visits, q) {
 // The engine flag is sticky, so it's cleared on every exit (abort included).
 const SEARCH_CHUNK = 2000;
 async function doSearch(g, sims = 2000, cPuct = 2.5, nroll = 1, simSeed = 0x12345678,
-                        maxSims = 150000, tag = null, grade = false) {
+                        maxSims = 32000, tag = null, grade = false) {
   select(g);
   E.useSim(simSeed);
   E.setGrade(grade ? 1 : 0);
@@ -284,7 +285,7 @@ function route(path, method, body) {
     if (action === 'end-turn') return doEndTurn(g);
     if (action === 'search') return doSearch(g,
       body.sims != null ? body.sims | 0 : 2000, 2.5, 1, 0x12345678,
-      body.maxSims != null ? body.maxSims | 0 : 150000,
+      body.maxSims != null ? body.maxSims | 0 : 32000,
       body.tag != null ? body.tag : null,
       !!body.grade);
     if (action === 'sweep-check') return doSweepCheck(g,
@@ -347,9 +348,13 @@ async function pump() {
       if (!E) {
         E = await loadEngine();
         // Settle on a clear winner: stop once the leading move's win-prob is decisive
-        // (<=3% / >=97%) or dominates the rest by >=15pts, with >=512 visits. Offline
-        // A/B (adaptive 2k-20k, 80 games): identical 97.5% winrate, ~3x fewer sims/move.
-        E.setValueStop(0.03, 0.97, 0.15, 512);
+        // (<=3% / >=97%) or beats the runner-up by >=15pts (>=256 visits), OR once
+        // it leads by >=2.5x visits / RED is already >=85% ahead (>=1024 visits).
+        // Contested comeback positions still search up to the 32k ceiling
+        // (HARD_SET.md: strength saturates at 32k; 288/300 = 96.0% at ~140k sims/game,
+        // ~9-10x faster than the un-gated 150k ceiling). Ignored in grading mode.
+        E.setValueStop(0.03, 0.97, 0.15, 256);
+        E.setDeepthink(2.5, 1024, 0.85);
       }
       const result = await route(path, method || 'GET', body);
       self.postMessage({ id, result });
