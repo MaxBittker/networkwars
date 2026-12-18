@@ -118,16 +118,35 @@ static void battle_tables(void) {
         assert(fabs(e.p - CAPP[a][d]) < 1e-12);
         assert(fabs(e.strength - CAPES[a][d]) < 1e-10);
     }
-    // Grow each dimension separately and together, revisit old cells, and cross
-    // the bounded cache into the original two-row fallback. Exact, not tolerance.
-    const int pairs[][2] = {{160,1}, {180,200}, {400,160}, {160,400}, {511,511},
-        {700,900}, {1023,1023}, {160,200}, {1024,160}, {160,1024}, {1400,1100}};
-    for (unsigned i = 0; i < sizeof(pairs)/sizeof(pairs[0]); i++) {
-        int a = pairs[i][0], d = pairs[i][1];
+    // Grow each dimension separately and together, and revisit old cells inside
+    // the exact extended table (< CAP_EXTENT). Exact, not tolerance.
+    const int exact_pairs[][2] = {{160,1}, {180,200}, {400,160}, {160,400},
+        {511,511}, {700,900}, {1023,1023}, {160,200}};
+    for (unsigned i = 0; i < sizeof(exact_pairs)/sizeof(exact_pairs[0]); i++) {
+        int a = exact_pairs[i][0], d = exact_pairs[i][1];
         CapEstimate actual = large_cap_estimate(a, d);
         CapEstimate expected = reference_cap_estimate(a, d);
         assert(actual.p == expected.p && actual.strength == expected.strength);
     }
+    // Beyond CAP_EXTENT, the O(1) Edgeworth expansion avoids quadratic DP stalls
+    // during 300-turn stalemate rollouts while matching exact DP closely.
+    const int asymp_pairs[][2] = {{1024,160}, {160,1024}, {1400,1100},
+        {1024,1024}, {1024,1000}, {1000,1024}, {1356,28}, {2000,1950}};
+    for (unsigned i = 0; i < sizeof(asymp_pairs)/sizeof(asymp_pairs[0]); i++) {
+        int a = asymp_pairs[i][0], d = asymp_pairs[i][1];
+        CapEstimate actual = large_cap_estimate(a, d);
+        CapEstimate expected = reference_cap_estimate(a, d);
+        assert(isfinite(actual.p) && actual.p >= 0.0 && actual.p <= 1.0);
+        assert(isfinite(actual.strength) && actual.strength >= 0.0 && actual.strength <= a - 1);
+        assert(fabs(actual.p - expected.p) < 5e-5);
+        if (expected.p > 1e-4) assert(fabs(actual.strength - expected.strength) < 0.05);
+    }
+    // Extreme stacks must stay O(1), finite, and monotone.
+    CapEstimate huge = large_cap_estimate(50000, 50000);
+    assert(isfinite(huge.p) && fabs(huge.p - 0.5) < 0.01);
+    assert(isfinite(huge.strength) && huge.strength > 150.0 && huge.strength < 250.0);
+    assert(capture_prob(50000, 100) == 1.0 && exp_cap_strength(50000, 100) == 49900.0);
+    assert(capture_prob(100, 50000) == 0.0 && exp_cap_strength(100, 50000) == 0.0);
     assert(capture_prob(400, 160) > .999999);
     assert(capture_prob(160, 400) < .000001);
     assert(exp_cap_strength(400, 0) == 399);

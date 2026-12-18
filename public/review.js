@@ -115,7 +115,7 @@ export function createReviewer(makeEngine, workers = REVIEW_WORKERS) {
       const s = mv.e
         ? await w.api(`/api/game/${replay.s.id}/end-turn`, 'POST')
         : await w.api(`/api/game/${replay.s.id}/attack`, 'POST', { from: mv.a[0], to: mv.a[1] });
-      if (s.error) { w.replays.delete(source); throw new Error(s.error); }
+      if (s.error) { w.replays.clear(); throw new Error(s.error); }
       replay.s = s;
       replay.pos++;
     }
@@ -142,7 +142,7 @@ export function createReviewer(makeEngine, workers = REVIEW_WORKERS) {
       // move's instead of a starved child's pessimistic estimate (which inflated gaps).
       const res = await w.api(`/api/game/${s.id}/search`, 'POST',
         { sims: REVIEW_SIMS, maxSims: REVIEW_MAX, grade: true });
-      if (res.error) throw new Error(res.error);
+      if (res.error) { w.replays.clear(); throw new Error(res.error); }
       if (!res.done || res.sims < REVIEW_SIMS) throw new Error('grading search interrupted');
       const all = res.all || res.top || [];
       const best = all[0] || null;

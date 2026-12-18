@@ -200,6 +200,8 @@ function buildResult(acts, visits, q) {
 // score-my-decisions) — never by autoplay or the h2h AI, which are trying to win.
 // The engine flag is sticky, so it's cleared on every exit (abort included).
 const SEARCH_CHUNK = 2000;
+const SEARCH_STEP = 256;
+const SEARCH_SLICE_MS = 100;
 async function doSearch(g, sims = 2000, cPuct = 2.5, nroll = 1, simSeed = 0x12345678,
                         maxSims = 32000, tag = null, grade = false) {
   select(g);
@@ -209,7 +211,17 @@ async function doSearch(g, sims = 2000, cPuct = 2.5, nroll = 1, simSeed = 0x1234
     E.uctBegin(g.owner, g.strength, g.turn, sims, cPuct, nroll, maxSims);
     let done = false;
     while (!done) {
-      done = E.uctStep(SEARCH_CHUNK);
+      // Step in small increments and yield once we finish SEARCH_CHUNK sims OR
+      // spend SEARCH_SLICE_MS ms, so slow/mobile positions still answer pings
+      // and incoming aborts promptly without adding timer overhead on fast ones.
+      const sliceAt = performance.now();
+      let stepped = 0;
+      while (!done && stepped < SEARCH_CHUNK) {
+        const step = Math.min(SEARCH_STEP, SEARCH_CHUNK - stepped);
+        done = E.uctStep(step);
+        stepped += step;
+        if (!done && performance.now() - sliceAt >= SEARCH_SLICE_MS) break;
+      }
       live.chunks++; live.chunkAt = performance.now();
       self.postMessage({ type: 'beat', sims: E.uctSimsDone() });   // progress, for stall reports
       if (tag != null) {

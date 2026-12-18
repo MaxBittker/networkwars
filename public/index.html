@@ -414,54 +414,94 @@ navigator.serviceWorker?.register('sw.js').catch((e) => note('sw', { msg: String
 
 // ---- independent engines: yours, the AI's, and (lazily, in review.js) the review pool's ----
 const engines = [];            // every worker's in-flight requests, for the export
+let workerSeq = 0;
+// Track actual visible ms per in-flight request (like thinkSync below), so a
+// request started mid-interval never reports more visible time than total time.
+function syncPendingVis(now = performance.now()) {
+  const vis = document.visibilityState === 'visible';
+  for (const e of engines) for (const p of e.pending.values()) {
+    if (p.visSince != null) { p.visMs += Math.max(0, now - p.visSince); p.visSince = null; }
+    if (vis) p.visSince = now;
+  }
+}
+const pendingVisMs = (p, now) => p.visMs + (p.visSince != null ? Math.max(0, now - p.visSince) : 0);
+document.addEventListener('visibilitychange', () => syncPendingVis());
+
 function makeEngine(name = 'review') {
-  // One URL per worker: WebKit shares a script load between workers started together,
-  // and the second one is then not controlled by sw.js, so its imports fail offline.
-  const w = new Worker(`engine.worker.js?${engines.length}`, { type: 'module' });
-  const pending = new Map();   // id -> { resolve, path, t }
-  let id = 0, pongs = [];
+  const pending = new Map();   // id -> { id, resolve, path, t, visMs, visSince }
+  let id = 0, pongs = [], w = null;
+  const failPending = (error) => {
+    for (const r of pongs.splice(0)) r(null);
+    for (const r of pending.values()) r.resolve({ error });
+    pending.clear();
+  };
+  const spawn = () => {
+    // One URL per worker: WebKit shares a script load between workers started together,
+    // and the second one is then not controlled by sw.js, so its imports fail offline.
+    const next = new Worker(`engine.worker.js?${workerSeq++}`, { type: 'module' });
+    next.onmessage = (e) => {
+      if (next !== w) return;
+      const d = e.data;
+      if (d.type === 'beat') { entry.beat = { sims: d.sims, at: performance.now() }; return; }
+      if (d.type === 'pong') { for (const r of pongs.splice(0)) r(d.probe); return; }
+      if (d.type === 'progress') return;             // neither side streams here
+      const r = pending.get(d.id);
+      if (r) { pending.delete(d.id); r.resolve(d.result); }
+    };
+    // A worker that fails to load or dies with an uncaught error never answers, and
+    // its callers (the AI pump above all) would wait forever without a trace. Answer
+    // everything in flight with an ordinary {error} reply instead.
+    next.onerror = (e) => {
+      if (next !== w) return;
+      const error = `${name} worker: ${e.message || 'failed'}`;
+      reportError(name, error);
+      failPending(error);
+    };
+    return next;
+  };
   // beat: the worker's last finished search chunk; ping: its probe(), answered
   // outside its request queue (null if it doesn't answer) — both for stall reports.
   const entry = { name, pending, beat: null,
     ping: () => new Promise((resolve) => {
-      pongs.push(resolve); w.postMessage({ ping: 1 });
-      setTimeout(() => resolve(null), 5000);
-    }) };
+      const done = (v) => {
+        clearTimeout(tm);
+        const idx = pongs.indexOf(done);
+        if (idx >= 0) pongs.splice(idx, 1);
+        resolve(v);
+      };
+      const tm = setTimeout(() => done(null), 5000);
+      pongs.push(done);
+      w.postMessage({ ping: 1 });
+    }),
+    restart: (reason) => {
+      const old = w;
+      entry.beat = null;
+      w = spawn();
+      try { old.terminate(); } catch (_) {}
+      failPending(reason);
+    } };
+  w = spawn();
   engines.push(entry);
-  w.onmessage = (e) => {
-    const d = e.data;
-    if (d.type === 'beat') { entry.beat = { sims: d.sims, at: performance.now() }; return; }
-    if (d.type === 'pong') { for (const r of pongs.splice(0)) r(d.probe); return; }
-    if (d.type === 'progress') return;             // neither side streams here
-    const r = pending.get(d.id);
-    if (r) { pending.delete(d.id); r.resolve(d.result); }
-  };
-  // A worker that fails to load or dies with an uncaught error never answers, and
-  // its callers (the AI pump above all) would wait forever without a trace. Answer
-  // everything in flight with an ordinary {error} reply instead.
-  w.onerror = (e) => {
-    const error = `${name} worker: ${e.message || 'failed'}`;
-    reportError(name, error);
-    for (const r of pending.values()) r.resolve({ error });
-    pending.clear();
-  };
   return (path, method = 'GET', body) => new Promise((resolve) => {
-    const k = ++id; pending.set(k, { resolve, path, t: performance.now(), vis: 0 });
+    const k = ++id, now = performance.now();
+    pending.set(k, { id: k, resolve, path, t: now, visMs: 0,
+      visSince: document.visibilityState === 'visible' ? now : null });
     w.postMessage({ id: k, path, method, body });
   });
 }
 // A worker that silently stops answering (killed by the OS) raises nothing at all.
 // Flag any request with no reply after STALL_S seconds of the page being VISIBLE —
 // a suspended phone page isn't stalled, and the slowest legitimate request (an AI
-// search at its 150k ceiling) takes seconds, not minutes. The report says where the
+// search at its 32k ceiling) takes seconds, not minutes. The report says where the
 // worker stopped: its last search chunk (from beats) and, if it still answers a
-// ping, what its queue is doing.
+// ping, what its queue is doing. If it does not answer a ping, terminate and
+// respawn it so the AI and review pumps recover instead of wedging the session.
 const STALL_S = 120;
 setInterval(() => {
   if (document.visibilityState !== 'visible') return;
+  const now = performance.now();
   for (const e of engines) for (const p of e.pending.values()) {
-    p.vis += 5;
-    if (p.vis >= STALL_S && !p.stalled) {
+    if (pendingVisMs(p, now) >= STALL_S * 1000 && !p.stalled) {
       p.stalled = true;
       reportStall(e, p);
     }
@@ -469,12 +509,19 @@ setInterval(() => {
 }, 5000);
 async function reportStall(e, p) {
   const now = performance.now(), age = (t) => ((now - t) / 1000).toFixed(1) + 's';
+  const visS = Math.round(pendingVisMs(p, now) / 1000);
   const beat = e.beat && e.beat.at > p.t ? e.beat : null;
-  const head = `no reply to ${p.path} after ${STALL_S}s visible (${age(p.t)} total)`
+  const head = `no reply to ${p.path} after ${visS}s visible (${age(p.t)} total)`
     + (beat ? ` · last chunk ${age(beat.at)} ago at ${beat.sims} sims` : ' · no search chunk finished');
   const probe = await e.ping();
-  reportError(e.name, head
-    + (probe ? ` · worker answers: ${JSON.stringify(probe)}` : ' · worker does not answer a ping'));
+  // Request finished while waiting on ping — the worker was slow, not dead.
+  if (e.pending.get(p.id) !== p) return;
+  if (probe) {
+    reportError(e.name, `${head} · worker answers: ${JSON.stringify(probe)}`);
+  } else {
+    reportError(e.name, `${head} · worker does not answer a ping · restarting worker`);
+    e.restart(`${e.name} worker stalled and was restarted`);
+  }
 }
 const api = makeEngine('you');   // your game — never issues a search while you play
 const aiApi = makeEngine('ai');  // the AI's background game
@@ -719,6 +766,7 @@ async function aiPump() {
   if (aiBusy) return;
   aiBusy = true;
   syncReviewLanes();
+  const retried = new Set();
   try {
     for (;;) {
       const i = nextAiSeed();
@@ -726,9 +774,16 @@ async function aiPump() {
       // One unplayable seed must not wedge the AI forever: before this, a worker
       // error threw out of the pump, and every later call picked the same broken
       // seed again, so the AI never finished another game all session.
+      // If the worker was silently killed by the OS and respawned, retry the seed
+      // once from its saved moves before isolating it in aiErr.
       try { await aiPlaySeed(i); }
       catch (e) {
-        aiErr[i] = String(e && e.message || e); console.warn(`AI seed ${i + 1}:`, e);
+        const msg = String(e && e.message || e);
+        if (/worker stalled and was restarted/.test(msg) && !retried.has(i)) {
+          retried.add(i);
+          continue;
+        }
+        aiErr[i] = msg; console.warn(`AI seed ${i + 1}:`, e);
         reportError('ai', `seed ${i + 1}: ${errMsg(e)}`);
       }
     }

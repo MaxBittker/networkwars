@@ -189,7 +189,31 @@ assert.equal(pumpCtx.nextAiSeed(), 0, 'an inspected pair has priority');
 lanes.length = 0;
 await pumpCtx.aiPump();
 assert.deepEqual(lanes, [1, 6], 'an open analysis panel keeps one review lane while the AI plays');
-console.log('PASS: AI pump plays the current seed first, isolates a failed seed, paces reviews');
+// Transient worker restart retries the seed once, then isolates if it fails again.
+let restartAttempts = 0;
+pumpCtx.aiErr = {};
+pumpCtx.seedPanelOn = () => false;
+pumpCtx.M.rounds = [dealt(), dealt()];
+pumpCtx.M.idx = 1;
+pumpCtx.aiPlaySeed = async (i) => {
+  if (i === 1 && restartAttempts++ === 0) throw new Error('ai worker stalled and was restarted');
+  pumpCtx.M.rounds[i].ai.result = 'won';
+};
+await pumpCtx.aiPump();
+assert.equal(restartAttempts, 2, 'seed retried once after worker restart');
+assert.equal(pumpCtx.M.rounds[1].ai.result, 'won');
+assert.deepEqual(Object.keys(pumpCtx.aiErr), []);
+restartAttempts = 0;
+pumpCtx.M.rounds = [dealt(), dealt()];
+pumpCtx.aiPlaySeed = async (i) => {
+  if (i === 1) { restartAttempts++; throw new Error('ai worker stalled and was restarted'); }
+  pumpCtx.M.rounds[i].ai.result = 'won';
+};
+await pumpCtx.aiPump();
+assert.equal(restartAttempts, 2, 'repeated worker restart is isolated after one retry');
+assert.deepEqual(Object.keys(pumpCtx.aiErr), ['1']);
+assert.equal(pumpCtx.M.rounds[0].ai.result, 'won');
+console.log('PASS: AI pump plays the current seed first, isolates a failed seed, retries once after restart, paces reviews');
 
 // Run the actual AI move loop: interrupt an older seed, then resume its saved
 // actions. Replaying the prefix must not search it again or duplicate history.
